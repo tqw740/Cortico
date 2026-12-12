@@ -7,7 +7,7 @@
  * 出站不编译“@某人”为 at 段；agent 写出的 @ 文本按普通文本发送。
  */
 import { shortTime } from '../../core/util.ts';
-import { QFACE_NAMES } from './qface-map.ts';
+import { QFACE_IDS_BY_NAME, QFACE_NAMES } from './qface-map.ts';
 
 
 /** OneBot消息段:{type, data} */
@@ -344,17 +344,60 @@ interface OutgoingArgs {
   text: string;
   /** 引用回复的平台 message_id(draft(reply_to) 收到的就是这个号) */
   reply_to_message_id?: number | string;
+  /** 群聊开头要 @ 的 QQ 号列表（或 "all" 表示 @全体成员） */
+  at?: string[];
   /** 图片base64(不含data:前缀);有则编译成image段(OneBot base64://) */
   image_base64?: string;
   /** 语音base64(不含data:前缀);有则整条消息只有这一个record段 */
   record_base64?: string;
 }
 
+const OUTGOING_TOKEN_RE = /<at\s+qq="(\d+|all)"\s*\/>|\[表情:([^\]]+)\]|\[face:(\d+)\]/g;
+
+function parseOutgoingText(text: string): Segment[] {
+  const segments: Segment[] = [];
+  let lastIndex = 0;
+  OUTGOING_TOKEN_RE.lastIndex = 0;
+  for (const match of text.matchAll(OUTGOING_TOKEN_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      segments.push({ type: 'text', data: { text: text.slice(lastIndex, idx) } });
+    }
+    if (match[1] !== undefined) {
+      segments.push({ type: 'at', data: { qq: match[1] } });
+    } else if (match[2] !== undefined) {
+      const id = QFACE_IDS_BY_NAME[match[2]];
+      if (id !== undefined) {
+        segments.push({ type: 'face', data: { id } });
+      } else {
+        segments.push({ type: 'text', data: { text: match[0] } });
+      }
+    } else if (match[3] !== undefined) {
+      segments.push({ type: 'face', data: { id: match[3] } });
+    }
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ type: 'text', data: { text: text.slice(lastIndex) } });
+  }
+  // 合并相邻的 text 段（如未知 [表情:xxx] 回退为纯文本后与前后文本合并）
+  const merged: Segment[] = [];
+  for (const seg of segments) {
+    const prev = merged[merged.length - 1];
+    if (seg.type === 'text' && prev?.type === 'text') {
+      prev.data = { text: String(prev.data.text ?? '') + String(seg.data.text ?? '') };
+    } else {
+      merged.push(seg);
+    }
+  }
+  return merged;
+}
+
 /**
- * 出站 → segment数组:reply段(如有)在前,然后image段(如有),最后text段
+ * 出站 → segment数组:reply段(如有)在前,然后at段(如有),image段(如有),最后解析后的文本/表情/句中at段
  * (text非空才加——支持只发图不带字)。
  * 语音条独占一条消息:QQ 的 record 段不与别的段同发,给了它就只发它。
- * 不做 @ 编译：agent 写出的“@某人”作为纯文本原样发出。
+ * 普通 `@昵称` 不做盲目编译，仅编译显式 `at` 参数与 `<at qq="..."/>`、`[表情:名称]`、`[face:ID]`。
  */
 export function buildOutgoing(args: OutgoingArgs): Segment[] {
   if (args.record_base64) {
@@ -364,11 +407,22 @@ export function buildOutgoing(args: OutgoingArgs): Segment[] {
   if (args.reply_to_message_id !== undefined) {
     segments.push({ type: 'reply', data: { id: String(args.reply_to_message_id) } });
   }
+  const atList = args.at?.filter(Boolean) ?? [];
+  for (const qq of atList) {
+    segments.push({ type: 'at', data: { qq } });
+  }
   if (args.image_base64) {
     segments.push({ type: 'image', data: { file: `base64://${args.image_base64}` } });
   }
   if (args.text) {
-    segments.push({ type: 'text', data: { text: args.text } });
+    const textSegments = parseOutgoingText(args.text);
+    if (atList.length > 0 && !args.image_base64 && textSegments[0]?.type === 'text') {
+      const firstText = String(textSegments[0].data.text ?? '');
+      if (firstText && !/^\s/.test(firstText)) {
+        textSegments[0].data = { text: ` ${firstText}` };
+      }
+    }
+    segments.push(...textSegments);
   }
   return segments;
 }

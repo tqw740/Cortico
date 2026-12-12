@@ -280,3 +280,8 @@ export const QFACE_NAMES: Record<string, string> = {
   "347": "大展宏兔",
   "348": "福萝卜",
 };
+
+/** 中文名称 → QQ face segment ID 的反向映射，供出站编译 `[表情:名称]`。 */
+export const QFACE_IDS_BY_NAME: Record<string, string> = Object.fromEntries(
+  Object.entries(QFACE_NAMES).map(([id, name]) => [name, id]),
+);

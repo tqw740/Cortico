@@ -400,4 +400,26 @@ describe('buildOutgoing', () => {
       { type: 'text', data: { text: '@阿明 收到' } },
     ]);
   });
+
+  it('显式 at 参数编译为开头 at 段并给紧随文本补空格', () => {
+    expect(buildOutgoing({ text: '收到', at: ['1001', '1002'], reply_to_message_id: 888 })).toEqual([
+      { type: 'reply', data: { id: '888' } },
+      { type: 'at', data: { qq: '1001' } },
+      { type: 'at', data: { qq: '1002' } },
+      { type: 'text', data: { text: ' 收到' } },
+    ]);
+  });
+
+  it('句中 <at qq="..."/> 与 [表情:名称]、[face:ID] 编译为对应段，未知表情保留原文', () => {
+    expect(
+      buildOutgoing({ text: '我觉得 <at qq="1001"/> 说的对[表情:呲牙][face:66][表情:没有这个]' }),
+    ).toEqual([
+      { type: 'text', data: { text: '我觉得 ' } },
+      { type: 'at', data: { qq: '1001' } },
+      { type: 'text', data: { text: ' 说的对' } },
+      { type: 'face', data: { id: '13' } },
+      { type: 'face', data: { id: '66' } },
+      { type: 'text', data: { text: '[表情:没有这个]' } },
+    ]);
+  });
 });

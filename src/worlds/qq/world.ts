@@ -145,6 +145,8 @@ interface PendingDraft {
   text: string;
   /** 引用回复的平台message_id(已从游标解析好) */
   replyMessageId?: number | string;
+  /** 群聊开头要 @ 的 QQ 号列表（或 "all"） */
+  at?: string[];
   /** 要发送的图片的句柄(`log:` 她看见过的 / `mem:` 她收藏的);无=纯文本 */
   imageRef?: string;
   /** 要发送的语音的句柄;语音条独占一条消息,与 text、imageRef 互斥 */
@@ -176,7 +178,19 @@ const DRAFT_DECL: Omit<ToolDef, 'handler'> = {
         description:
           'Target conversation: "group:<id>" or "private:<id>" (numeric QQ group/user id, not a name). Optional when reply_to is given (taken from the quoted message).',
       },
-      text: { type: 'string', description: 'Message text. Optional if image is given.' },
+      text: {
+        type: 'string',
+        description:
+          'Message text. Optional if image is given. Use [表情:名称] (e.g. [表情:呲牙]) for native QQ emojis, '
+          + 'or <at qq="123456"/> for inline @-mentions.',
+      },
+      at: {
+        type: 'array',
+        items: { type: 'string' },
+        description:
+          'Optional. QQ user IDs (or "all" for @全体成员) to @-mention at the start of a group message. '
+          + 'Pass numeric QQ IDs shown in "Name(123456)", never nicknames.',
+      },
       image: {
         type: 'string',
         description:
@@ -1492,6 +1506,7 @@ export class QQWorld implements World {
     opts: {
       text: string;
       replyMessageId?: number | string;
+      at?: string[];
       imageRef?: string;
       imageBytes?: Uint8Array;
       voiceRef?: string;
@@ -1507,6 +1522,7 @@ export class QQWorld implements World {
     const message = buildOutgoing({
       text: opts.text,
       reply_to_message_id: opts.replyMessageId,
+      at: opts.at,
       image_base64: imageBase64,
       ...(opts.voiceBytes ? { record_base64: Buffer.from(opts.voiceBytes).toString('base64') } : {}),
     });
@@ -1520,9 +1536,10 @@ export class QQWorld implements World {
 
     // 回录正文:文字 + (如有)图片标记,保证自己发的图在历史里也可见。
     // 行首保留平台消息号,使历史查询结果可引用自身消息。
+    const atMark = opts.at?.length ? opts.at.map((qq) => (qq === 'all' ? '@全体成员' : `@${qq}`)).join(' ') : '';
     const imgMark = opts.imageRef ? `[图片: ${opts.imageRef}]` : '';
     const voiceMark = opts.voiceRef ? `[语音: ${opts.voiceRef}]` : '';
-    const selfBody = [opts.text, imgMark, voiceMark].filter(Boolean).join(' ');
+    const selfBody = [atMark, opts.text, imgMark, voiceMark].filter(Boolean).join(' ');
     const selfBlob = opts.imageRef
       ? { handle: opts.imageRef, fallbackText: '你发出的图片' }
       : opts.voiceRef
@@ -1583,9 +1600,14 @@ export class QQWorld implements World {
           typeof args.image === 'string' && args.image.trim() ? args.image.trim() : undefined;
         const voiceArg =
           typeof args.voice === 'string' && args.voice.trim() ? args.voice.trim() : undefined;
-        if (!rawText.trim() && !imageArg && !voiceArg) return '[bad input] provide at least one of text, image or voice';
-        if (voiceArg && (rawText.trim() || imageArg || (args.reply_to !== undefined && args.reply_to !== null && String(args.reply_to) !== ''))) {
-          return '[bad input] a voice bar is a message of its own; it carries no text, image or quote-reply';
+        const atParsed = parseAtArg(args.at);
+        if ('error' in atParsed) return `[bad input] ${atParsed.error}`;
+        const atList = atParsed.ids;
+        if (!rawText.trim() && !imageArg && !voiceArg && atList.length === 0) {
+          return '[bad input] provide at least one of text, image, voice or at';
+        }
+        if (voiceArg && (rawText.trim() || imageArg || atList.length > 0 || (args.reply_to !== undefined && args.reply_to !== null && String(args.reply_to) !== ''))) {
+          return '[bad input] a voice bar is a message of its own; it carries no text, image, at or quote-reply';
         }
         // 纯空白正文视为不带字(避免只发图时混进一个空白 text 段)
         const text = rawText.trim() ? rawText : '';
@@ -1598,6 +1620,9 @@ export class QQWorld implements World {
 
         const target = this.resolveTarget(toArg, replyToId);
         if ('error' in target) return `[send failed] ${target.error}`;
+        if (atList.length > 0 && target.kind !== 'group') {
+          return '[bad input] @-mentions only work in group chats';
+        }
 
         const rep = this.resolveReplyMessageId(args.reply_to);
         if ('error' in rep) return `[send failed] ${rep.error}`;
@@ -1634,7 +1659,14 @@ export class QQWorld implements World {
           previewLine = `[will send voice: ${voiceArg}]`;
         }
 
-        this.pendingDraft = { target, text, replyMessageId: rep.mid, imageRef, voiceRef };
+        this.pendingDraft = {
+          target,
+          text,
+          replyMessageId: rep.mid,
+          ...(atList.length > 0 ? { at: atList } : {}),
+          imageRef,
+          voiceRef,
+        };
 
         // 排出当下已积、尚未投递的QQ会话事件(consume-once)。正文不能伪装成
         // draft 工具结果:交回 loop 按常规投递,本轮下一次推理前它们就在眼前,
@@ -1643,7 +1675,8 @@ export class QQWorld implements World {
         ctx.queueExternalEvents?.(drained);
 
         const lines = [`[draft staged → ${this.targetDesc(target)}]`];
-        lines.push(text.trim() ? `Text: ${text}` : voiceRef ? '(voice bar, no text)' : '(image only, no text)');
+        if (atList.length > 0) lines.push(`At: ${atList.map((qq) => (qq === 'all' ? '@全体成员' : `@${qq}`)).join(' ')}`);
+        lines.push(text.trim() ? `Text: ${text}` : voiceRef ? '(voice bar, no text)' : imageRef ? '(image only, no text)' : '(at only, no text)');
         if (previewLine) lines.push(previewLine);
         lines.push(
           '',
@@ -1689,6 +1722,7 @@ export class QQWorld implements World {
             const receipt = await this.sendToTarget(draft.target, {
               text: draft.text,
               replyMessageId: draft.replyMessageId,
+              at: draft.at,
               imageRef: draft.imageRef,
               imageBytes,
               voiceRef: draft.voiceRef,
@@ -1773,4 +1807,25 @@ function looksLikeGif(data: Record<string, unknown>): boolean {
 function normalizeImageId(raw: string): string {
   const m = raw.match(/(\d+)/);
   return m ? `IMG-${m[1]}` : raw.trim();
+}
+
+/** 解析并校验 `at` 参数：接受数字 QQ 号（或 `"all"`）的字符串数组或单个字符串。 */
+function parseAtArg(raw: unknown): { ids: string[] } | { error: string } {
+  if (raw === undefined || raw === null) return { ids: [] };
+  const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : null;
+  if (!items) return { error: 'at must be an array of numeric QQ user IDs (or "all")' };
+  const ids: string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'string') return { error: 'at must contain strings of numeric QQ user IDs (or "all")' };
+    const cleaned = item.trim().replace(/^@/, '');
+    if (!cleaned) continue;
+    if (cleaned.toLowerCase() === 'all') {
+      ids.push('all');
+    } else if (/^\d+$/.test(cleaned)) {
+      ids.push(cleaned);
+    } else {
+      return { error: `invalid at target "${item}": use numeric QQ user ID or "all", not a nickname` };
+    }
+  }
+  return { ids };
 }
